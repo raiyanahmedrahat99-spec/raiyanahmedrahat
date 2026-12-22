@@ -109,14 +109,18 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // -------------------------------------------------------------------------
-    // 4. Cinematic Scroll Reveal Animations (with automatic card stagger)
+    // 4. Site-Wide Coordinated Scroll Reveal System
     // -------------------------------------------------------------------------
-    const staggerGroups = document.querySelectorAll('#projects-grid, #cert-grid, .ventures-stack, .timeline');
+    document.querySelectorAll('.skills-grid .skill-group').forEach((group, index) => {
+        group.style.setProperty('--reveal-delay', `${index * 70}ms`);
+    });
+
+    const staggerGroups = document.querySelectorAll('#projects-grid, .ventures-stack, .timeline, .about-facts, .contact-channels');
     staggerGroups.forEach((group) => {
-        const items = group.querySelectorAll('.reveal');
+        const items = group.querySelectorAll('.reveal, .fact-row, .contact-channel');
         items.forEach((item, index) => {
-            const delay = Math.min(index % 3, 2) * 85;
-            item.style.setProperty('--reveal-delay', `${delay}ms`);
+            if (!item.classList.contains('reveal')) item.classList.add('reveal');
+            item.style.setProperty('--reveal-delay', `${Math.min(index, 5) * 85}ms`);
         });
     });
 
@@ -369,7 +373,8 @@ document.addEventListener('DOMContentLoaded', () => {
             const safeUrl = encodeAssetUrl(cert.file);
 
             const card = document.createElement('article');
-            card.className = 'cert-card reveal is-visible';
+            card.className = 'cert-card cert-card--animated';
+            card.style.setProperty('--cert-delay', `${Math.min(filtered.indexOf(cert), 8) * 55}ms`);
 
             const top = document.createElement('div');
 

@@ -30,7 +30,9 @@
     --status-warning: #FBBF24;
 
     /* Typography */
-    --font-sans: 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    --font-display: 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    --font-body: 'Manrope', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    --font-sans: var(--font-body);
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
     --text-display: clamp(2.85rem, 6.2vw, 5.25rem);
@@ -541,6 +543,37 @@ ol {
 /* --------------------------------------------------------------------------
    6. Navigation
    -------------------------------------------------------------------------- */
+h1, h2, h3, h4, .nav-brand, .fact-value, .timeline-role, .project-title, .venture-title, .cert-title {
+    font-family: var(--font-display);
+}
+
+.section-rule {
+    grid-column: 1 / -1;
+    margin-top: var(--space-4);
+}
+
+@keyframes navFadeDown {
+    from {
+        opacity: 0;
+        transform: translateY(-10px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+@keyframes certCardIn {
+    from {
+        opacity: 0;
+        transform: translateY(16px) scale(0.985);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0) scale(1);
+    }
+}
+
 .site-header {
     position: fixed;
     top: 0;
@@ -552,6 +585,8 @@ ol {
     backdrop-filter: blur(16px);
     -webkit-backdrop-filter: blur(16px);
     border-bottom: 1px solid transparent;
+    opacity: 0;
+    animation: navFadeDown 680ms var(--ease-expo) 40ms forwards;
     transition:
         border-color var(--duration-base) var(--ease-out),
         background-color var(--duration-base) var(--ease-out);
@@ -1052,7 +1087,51 @@ ol {
     display: flex;
     flex-direction: column;
     gap: var(--space-4);
-    transition: background-color var(--duration-base) var(--ease-out);
+    opacity: 0;
+    transform: translateY(20px);
+    transition:
+        opacity var(--duration-slow) var(--ease-out),
+        transform var(--duration-cinema) var(--ease-expo),
+        background-color var(--duration-base) var(--ease-out);
+    transition-delay: var(--reveal-delay, 0ms);
+}
+
+.skills-grid.is-visible .skill-group {
+    opacity: 1;
+    transform: translateY(0);
+}
+
+.cert-card--animated {
+    opacity: 0;
+    animation: certCardIn 540ms var(--ease-expo) forwards;
+    animation-delay: var(--cert-delay, 0ms);
+}
+
+/* Mobile hero: bring portrait into balanced view above CTAs/fold */
+@media (max-width: 860px) {
+    .hero-portrait-wrap {
+        order: -1;
+        justify-self: start;
+        max-width: 220px;
+    }
+
+    .hero-portrait-frame {
+        aspect-ratio: 4 / 5;
+        border-radius: var(--radius-lg);
+    }
+
+    .hero-grid {
+        gap: var(--space-6);
+    }
+
+    .hero-status {
+        margin-bottom: var(--space-4);
+    }
+}
+
+/* Tablet overflow guard for third-party NEXA pulse ring */
+html {
+    overflow-x: clip;
 }
 
 .skill-group:hover {
@@ -1824,6 +1903,9 @@ textarea.form-control {
 
     .reveal,
     .reveal-mask > span,
+    .site-header,
+    .skill-group,
+    .cert-card--animated,
     .hero-word,
     .hero-status,
     .hero-role-row,
@@ -1834,6 +1916,7 @@ textarea.form-control {
         opacity: 1 !important;
         transform: none !important;
         clip-path: none !important;
+        animation: none !important;
     }
 
     .hero-rule,
@@ -1965,11 +2048,11 @@ textarea.form-control {
     }
 
     .hero-portrait-wrap {
-        max-width: 100%;
+        max-width: 170px;
     }
 
     .hero-portrait-frame {
-        max-width: 280px;
+        max-width: 170px;
     }
 
     .venture-panel,
