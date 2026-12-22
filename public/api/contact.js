@@ -2,21 +2,23 @@ const fs = require('fs');
 const path = require('path');
 const https = require('https');
 
-// Helper to load .env variables if not already injected by the environment
+// Helper to load .env variables locally if not already injected by the hosting environment
 function loadEnv() {
     try {
         const envPath = path.resolve(process.cwd(), '.env');
         if (fs.existsSync(envPath)) {
             const envContent = fs.readFileSync(envPath, 'utf8');
-            envContent.split(/\r?\n/).forEach(line => {
+            envContent.split(/\r?\n/).forEach((line) => {
                 const trimmed = line.trim();
                 if (trimmed && !trimmed.startsWith('#')) {
                     const eqIndex = trimmed.indexOf('=');
                     if (eqIndex > 0) {
                         const key = trimmed.slice(0, eqIndex).trim();
                         let value = trimmed.slice(eqIndex + 1).trim();
-                        if ((value.startsWith('"') && value.endsWith('"')) || 
-                            (value.startsWith("'") && value.endsWith("'"))) {
+                        if (
+                            (value.startsWith('"') && value.endsWith('"')) ||
+                            (value.startsWith("'") && value.endsWith("'"))
+                        ) {
                             value = value.slice(1, -1);
                         }
                         if (!process.env[key]) {
@@ -26,28 +28,74 @@ function loadEnv() {
                 }
             });
         }
-    } catch (e) {
-        // Silently continue if env file cannot be read
+    } catch {
+        // Silently continue if .env cannot be read
     }
 }
 
 loadEnv();
 
-// SMS Gateway Configuration
-const SMS_GATEWAY_BASE_URL = process.env.SMS_GATEWAY_BASE_URL || 'https://api.smsgateway.com.bd/api';
-const SMS_GATEWAY_CLIENT_ID = process.env.SMS_GATEWAY_CLIENT_ID || 'client_uXfE0';
-const SMS_GATEWAY_KEY = process.env.SMS_GATEWAY_KEY || process.env.SMS_GATEWAY_API_KEY || 'chrK2ui9S4flrQ3n2sOi';
+// Configuration — read strictly from server-side environment variables (no hardcoded credentials)
+const SMS_GATEWAY_BASE_URL = (process.env.SMS_GATEWAY_BASE_URL || 'https://api.smsgateway.com.bd/api').replace(/\/$/, '');
+const MAX_BODY_BYTES = 16 * 1024; // 16 KB max request payload
 
-/**
- * Format and strictly sanitize recipient phone number for SMS Gateway.
- * Converts strings like "+88016..." or "88016..." into standard local format "016...".
- */
+// Lightweight per-instance rate limiter (5 requests per 10 minutes per IP)
+const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
+const RATE_LIMIT_MAX = 5;
+const rateLimitStore = new Map();
+
+function checkRateLimit(clientIp) {
+    if (!clientIp) return true;
+    const now = Date.now();
+    const entry = rateLimitStore.get(clientIp);
+
+    if (!entry || now > entry.resetAt) {
+        rateLimitStore.set(clientIp, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+        // Opportunistic cleanup to keep memory bounded
+        if (rateLimitStore.size > 500) {
+            for (const [ip, record] of rateLimitStore.entries()) {
+                if (now > record.resetAt) rateLimitStore.delete(ip);
+            }
+        }
+        return true;
+    }
+
+    if (entry.count >= RATE_LIMIT_MAX) {
+        return false;
+    }
+
+    entry.count += 1;
+    return true;
+}
+
+const ALLOWED_ORIGINS = new Set([
+    'https://www.raiyanahmed.xyz',
+    'https://raiyanahmed.xyz'
+]);
+
+function isAllowedOrigin(origin) {
+    if (!origin) return false;
+    if (ALLOWED_ORIGINS.has(origin)) return true;
+    return /^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/.test(origin);
+}
+
+function sendJson(res, statusCode, payload) {
+    res.statusCode = statusCode;
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    res.end(JSON.stringify(payload));
+}
+
+function sanitizeText(value, maxLength) {
+    if (typeof value !== 'string') return '';
+    // Strip ASCII control characters to prevent injection/log forging
+    return value.replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLength);
+}
+
 function sanitizePhoneNumber(phone) {
     if (!phone) return '';
-    // Strip all non-digit characters
     let digits = phone.toString().replace(/[^0-9]/g, '');
-
-    // Convert +88016... or 88016... to 016...
     if (digits.startsWith('880')) {
         digits = digits.slice(2);
     } else if (digits.length === 10 && digits.startsWith('1')) {
@@ -56,49 +104,111 @@ function sanitizePhoneNumber(phone) {
     return digits;
 }
 
-/**
- * Validate phone number
- */
 function isValidPhoneNumber(phone) {
     const cleaned = sanitizePhoneNumber(phone);
-    // Standard Bangladeshi mobile number format (11 digits starting with 013-019) or standard 8-16 digits
     return /^01[3-9][0-9]{8}$/.test(cleaned) || /^[0-9]{8,15}$/.test(cleaned);
 }
 
-/**
- * Sends SMS via SMSGateway.BD API
- */
-async function sendSmsGatewayMessage(recipient, message) {
-    const url = `${SMS_GATEWAY_BASE_URL.replace(/\/$/, '')}/send-message`;
-    const payload = JSON.stringify({
-        client_id: SMS_GATEWAY_CLIENT_ID,
-        key: SMS_GATEWAY_KEY,
-        recipient: recipient,
-        message: message
-    });
+function isValidEmail(email) {
+    if (typeof email !== 'string' || email.length > 254) return false;
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
 
-    // Check if global fetch is available (Node 18+)
-    if (typeof fetch === 'function') {
-        const res = await fetch(url, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Content-Length': Buffer.byteLength(payload).toString()
-            },
-            body: payload
-        });
-
-        const data = await res.json().catch(() => null);
-        console.log("=== SMS GATEWAY RESPONSE ===", data);
-
-        if (!res.ok || (data && data.response_code && data.response_code !== 200)) {
-            const errMsg = (data && (data.message || data.error)) || `Gateway error with code ${data ? data.response_code : res.status}`;
-            throw new Error(errMsg);
+function parseRequestBody(req) {
+    if (req.body && typeof req.body === 'object') {
+        const serialized = JSON.stringify(req.body);
+        if (Buffer.byteLength(serialized, 'utf8') > MAX_BODY_BYTES) {
+            const err = new Error('PAYLOAD_TOO_LARGE');
+            err.code = 'PAYLOAD_TOO_LARGE';
+            throw err;
         }
-        return data;
+        return Promise.resolve(req.body);
     }
 
-    // Fallback to native https module for Node environments without global fetch
+    if (typeof req.body === 'string') {
+        if (Buffer.byteLength(req.body, 'utf8') > MAX_BODY_BYTES) {
+            const err = new Error('PAYLOAD_TOO_LARGE');
+            err.code = 'PAYLOAD_TOO_LARGE';
+            throw err;
+        }
+        try {
+            return Promise.resolve(JSON.parse(req.body));
+        } catch {
+            return Promise.resolve(null);
+        }
+    }
+
+    return new Promise((resolve, reject) => {
+        let totalBytes = 0;
+        let data = '';
+        let aborted = false;
+
+        req.on('data', (chunk) => {
+            if (aborted) return;
+            totalBytes += Buffer.byteLength(chunk);
+            if (totalBytes > MAX_BODY_BYTES) {
+                aborted = true;
+                const err = new Error('PAYLOAD_TOO_LARGE');
+                err.code = 'PAYLOAD_TOO_LARGE';
+                reject(err);
+                return;
+            }
+            data += chunk;
+        });
+
+        req.on('end', () => {
+            if (aborted) return;
+            if (!data) return resolve({});
+            try {
+                resolve(JSON.parse(data));
+            } catch {
+                resolve(null);
+            }
+        });
+
+        req.on('error', reject);
+    });
+}
+
+/**
+ * Sends SMS via configured SMS Gateway API.
+ * Never logs personal data, request payload, or credentials.
+ */
+async function sendSmsGatewayMessage(recipient, message, clientId, apiKey) {
+    const url = `${SMS_GATEWAY_BASE_URL}/send-message`;
+    const payload = JSON.stringify({
+        client_id: clientId,
+        key: apiKey,
+        recipient,
+        message
+    });
+
+    if (typeof fetch === 'function') {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 10000);
+        try {
+            const res = await fetch(url, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Content-Length': Buffer.byteLength(payload).toString()
+                },
+                body: payload,
+                signal: controller.signal
+            });
+
+            const data = await res.json().catch(() => null);
+            const code = data && data.response_code ? data.response_code : res.status;
+
+            if (!res.ok || (data && data.response_code && data.response_code !== 200)) {
+                throw new Error(`SMS gateway returned non-success status (${code})`);
+            }
+            return { ok: true, code };
+        } finally {
+            clearTimeout(timeoutId);
+        }
+    }
+
     return new Promise((resolve, reject) => {
         const parsedUrl = new URL(url);
         const options = {
@@ -114,31 +224,32 @@ async function sendSmsGatewayMessage(recipient, message) {
 
         const req = https.request(options, (res) => {
             let body = '';
-            res.on('data', (chunk) => body += chunk);
+            res.on('data', (chunk) => {
+                if (body.length < 8192) body += chunk;
+            });
             res.on('end', () => {
                 try {
                     const data = body ? JSON.parse(body) : {};
-                    console.log("=== SMS GATEWAY RESPONSE ===", data);
+                    const code = data.response_code || res.statusCode;
                     if (res.statusCode >= 200 && res.statusCode < 300 && (!data.response_code || data.response_code === 200)) {
-                        resolve(data);
+                        resolve({ ok: true, code });
                     } else {
-                        reject(new Error(data.message || data.error || `Gateway returned status ${res.statusCode}`));
+                        reject(new Error(`SMS gateway returned non-success status (${code})`));
                     }
-                } catch (err) {
-                    console.log("=== SMS GATEWAY RESPONSE ===", body);
+                } catch {
                     if (res.statusCode >= 200 && res.statusCode < 300) {
-                        resolve({ raw: body });
+                        resolve({ ok: true, code: res.statusCode });
                     } else {
-                        reject(new Error(`Gateway error: ${body || res.statusCode}`));
+                        reject(new Error(`SMS gateway returned status ${res.statusCode}`));
                     }
                 }
             });
         });
 
-        req.on('error', (err) => reject(err));
+        req.on('error', () => reject(new Error('SMS gateway connection failed')));
         req.setTimeout(10000, () => {
             req.destroy();
-            reject(new Error('SMS Gateway connection timed out'));
+            reject(new Error('SMS gateway connection timed out'));
         });
 
         req.write(payload);
@@ -150,128 +261,134 @@ async function sendSmsGatewayMessage(recipient, message) {
  * Main API Handler (Vercel Serverless / Node HTTP)
  */
 module.exports = async function handler(req, res) {
-    // Enable CORS headers
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    const origin = req.headers && req.headers.origin;
+    if (isAllowedOrigin(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+    }
     res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 
-    // Handle preflight OPTIONS request
     if (req.method === 'OPTIONS') {
-        res.statusCode = 200;
+        res.statusCode = 204;
         res.end();
         return;
     }
 
     if (req.method !== 'POST') {
-        res.statusCode = 405;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ success: false, error: 'Method Not Allowed. Use POST.' }));
-        return;
+        return sendJson(res, 405, { success: false, error: 'Method Not Allowed. Use POST.' });
     }
 
+    // Per-IP rate limiting
+    const forwardedFor = req.headers && req.headers['x-forwarded-for'];
+    const clientIp =
+        (typeof forwardedFor === 'string' && forwardedFor.split(',')[0].trim()) ||
+        (req.socket && req.socket.remoteAddress) ||
+        '';
+    if (!checkRateLimit(clientIp)) {
+        res.setHeader('Retry-After', String(Math.ceil(RATE_LIMIT_WINDOW_MS / 1000)));
+        return sendJson(res, 429, {
+            success: false,
+            error: 'Too many submissions. Please wait a few minutes before trying again.'
+        });
+    }
+
+    let body;
     try {
-        let body = req.body;
-
-        // Parse body if it arrived as string or stream
-        if (typeof body === 'string') {
-            try {
-                body = JSON.parse(body);
-            } catch (e) {
-                const urlParams = new URLSearchParams(body);
-                body = Object.fromEntries(urlParams.entries());
-            }
-        } else if (!body) {
-            body = await new Promise((resolve, reject) => {
-                let data = '';
-                req.on('data', chunk => data += chunk);
-                req.on('end', () => {
-                    try {
-                        resolve(data ? JSON.parse(data) : {});
-                    } catch {
-                        const urlParams = new URLSearchParams(data);
-                        resolve(Object.fromEntries(urlParams.entries()));
-                    }
-                });
-                req.on('error', reject);
-            });
+        body = await parseRequestBody(req);
+    } catch (err) {
+        if (err && err.code === 'PAYLOAD_TOO_LARGE') {
+            return sendJson(res, 413, { success: false, error: 'Request payload is too large.' });
         }
+        return sendJson(res, 400, { success: false, error: 'Invalid request body.' });
+    }
 
-        const { name, phone, email, subject, message } = body || {};
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return sendJson(res, 400, { success: false, error: 'Invalid JSON payload.' });
+    }
 
-        // Validation
-        if (!name || typeof name !== 'string' || !name.trim()) {
-            res.statusCode = 400;
-            res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ success: false, error: 'Full Name is required.' }));
-            return;
-        }
+    // Honeypot spam protection — silently succeed without sending SMS
+    if (typeof body.website === 'string' && body.website.trim().length > 0) {
+        return sendJson(res, 200, {
+            success: true,
+            message: 'Thank you for your inquiry.'
+        });
+    }
 
-        if (!phone || !isValidPhoneNumber(phone)) {
-            res.statusCode = 400;
-            res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ 
-                success: false, 
-                error: 'Valid Phone Number is required (e.g. +8801XXXXXXXXX or 01XXXXXXXXX).' 
-            }));
-            return;
-        }
+    // Read SMS credentials strictly from environment variables
+    const clientId = process.env.SMS_GATEWAY_CLIENT_ID || '';
+    const apiKey = process.env.SMS_GATEWAY_KEY || process.env.SMS_GATEWAY_API_KEY || '';
 
-        if (!email || typeof email !== 'string' || !email.includes('@')) {
-            res.statusCode = 400;
-            res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ success: false, error: 'Valid Email Address is required.' }));
-            return;
-        }
+    const rawName = typeof body.name === 'string' ? body.name.trim() : '';
+    const rawPhone = typeof body.phone === 'string' ? body.phone.trim() : '';
+    const rawEmail = typeof body.email === 'string' ? body.email.trim() : '';
+    const rawSubject = typeof body.subject === 'string' ? body.subject.trim() : '';
+    const rawMessage = typeof body.message === 'string' ? body.message.trim() : '';
 
-        if (!subject || typeof subject !== 'string' || !subject.trim()) {
-            res.statusCode = 400;
-            res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ success: false, error: 'Subject is required.' }));
-            return;
-        }
+    // Strict server-side validation & length limits
+    if (!rawName || rawName.length < 2 || rawName.length > 100) {
+        return sendJson(res, 400, {
+            success: false,
+            error: 'Please provide a valid full name (2–100 characters).'
+        });
+    }
 
-        if (!message || typeof message !== 'string' || !message.trim()) {
-            res.statusCode = 400;
-            res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ success: false, error: 'Message content is required.' }));
-            return;
-        }
+    if (!rawPhone || !isValidPhoneNumber(rawPhone)) {
+        return sendJson(res, 400, {
+            success: false,
+            error: 'Please provide a valid phone number (e.g. +8801XXXXXXXXX or 01XXXXXXXXX).'
+        });
+    }
 
-        const sanitizedRecipient = sanitizePhoneNumber(phone);
-        const contactName = name.trim();
+    if (!isValidEmail(rawEmail)) {
+        return sendJson(res, 400, {
+            success: false,
+            error: 'Please provide a valid email address.'
+        });
+    }
 
-        // Construct exact required SMS message with executive portfolio domain
-        const smsMessage = `Dear ${contactName}, thank you for your inquiry. I appreciate you taking the time to connect. My office is reviewing your note. Feel free to join a quick sync: https://meet.google.com/cdc-kqjv-zur or reach out at +88016223697899 (Direct) / +8809697732099 (Office: 10 AM-6 PM). Visit: https://raiyanahmed.xyz`;
+    if (!rawSubject || rawSubject.length < 2 || rawSubject.length > 150) {
+        return sendJson(res, 400, {
+            success: false,
+            error: 'Please provide a valid subject (2–150 characters).'
+        });
+    }
 
-        // Send SMS through SMS Gateway
-        let gatewayResult = null;
-        let smsError = null;
+    if (!rawMessage || rawMessage.length < 5 || rawMessage.length > 3000) {
+        return sendJson(res, 400, {
+            success: false,
+            error: 'Please provide a message between 5 and 3,000 characters.'
+        });
+    }
 
-        try {
-            gatewayResult = await sendSmsGatewayMessage(sanitizedRecipient, smsMessage);
-        } catch (err) {
-            console.error('SMS Gateway dispatch error:', err.message);
-            smsError = err.message;
-        }
+    if (!clientId || !apiKey) {
+        console.error('Contact API configuration error: SMS gateway environment variables are missing.');
+        return sendJson(res, 503, {
+            success: false,
+            error: 'The messaging gateway is not configured right now. Please email email@raiyan.com directly.'
+        });
+    }
 
-        // Return response
-        res.statusCode = 200;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({
+    const contactName = sanitizeText(rawName, 80);
+    const sanitizedRecipient = sanitizePhoneNumber(rawPhone);
+
+    const smsMessage = `Dear ${contactName}, thank you for your inquiry. I appreciate you taking the time to connect. My office is reviewing your note. Feel free to join a quick sync: https://meet.google.com/cdc-kqjv-zur or reach out at +88016223697899 (Direct) / +8809697732099 (Office: 10 AM-6 PM). Visit: https://www.raiyanahmed.xyz`;
+
+    try {
+        await sendSmsGatewayMessage(sanitizedRecipient, smsMessage, clientId, apiKey);
+        return sendJson(res, 200, {
             success: true,
             message: 'Your message has been received successfully. A confirmation SMS has been dispatched to your phone number.',
-            smsStatus: smsError ? 'gateway_warning' : 'dispatched',
-            gatewayResponse: gatewayResult,
-            warning: smsError ? `SMS could not be delivered: ${smsError}` : undefined
-        }));
-
+            smsStatus: 'dispatched'
+        });
     } catch (err) {
-        console.error('API Error in /api/contact:', err);
-        res.statusCode = 500;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ 
-            success: false, 
-            error: 'An internal server error occurred while processing your request. Please try again later.' 
-        }));
+        // Safe log without PII or secrets
+        console.error('Contact API SMS gateway warning:', err && err.message ? err.message : 'Unknown error');
+        return sendJson(res, 200, {
+            success: true,
+            message: 'Your inquiry was received, but the confirmation SMS could not be delivered.',
+            smsStatus: 'gateway_warning',
+            warning: 'Your inquiry was received, but the confirmation SMS could not be delivered right now. You may also reach out directly at email@raiyan.com.'
+        });
     }
 };
