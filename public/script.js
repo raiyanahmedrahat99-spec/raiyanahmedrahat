@@ -111,16 +111,12 @@ document.addEventListener('DOMContentLoaded', () => {
     // -------------------------------------------------------------------------
     // 4. Site-Wide Coordinated Scroll Reveal System
     // -------------------------------------------------------------------------
-    document.querySelectorAll('.skills-grid .skill-group').forEach((group, index) => {
-        group.style.setProperty('--reveal-delay', `${index * 70}ms`);
-    });
-
-    const staggerGroups = document.querySelectorAll('#projects-grid, .ventures-stack, .timeline, .about-facts, .contact-channels');
+    const staggerGroups = document.querySelectorAll('#projects-grid, .ventures-grid, .ledger, .skills-list-wrap, .stat-strip, .contact-channels');
     staggerGroups.forEach((group) => {
-        const items = group.querySelectorAll('.reveal, .fact-row, .contact-channel');
+        const items = group.querySelectorAll('.reveal, .stat-cell, .contact-row');
         items.forEach((item, index) => {
             if (!item.classList.contains('reveal')) item.classList.add('reveal');
-            item.style.setProperty('--reveal-delay', `${Math.min(index, 5) * 85}ms`);
+            item.style.setProperty('--reveal-delay', `${Math.min(index, 5) * 80}ms`);
         });
     });
 
